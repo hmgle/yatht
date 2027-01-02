@@ -13,7 +13,8 @@ seccomp backend is a compatibility tool, not a complete emulation of Linux
 socket semantics or a security boundary.
 
 The implementation requires Rust 1.95 or newer and targets Linux x86_64 with
-kernel 6.9 or newer. The key kernel features are `SECCOMP_RET_USER_NOTIF`,
+kernel 6.9 or newer, supporting both `x86_64-unknown-linux-gnu` and static
+`x86_64-unknown-linux-musl` builds. The key kernel features are `SECCOMP_RET_USER_NOTIF`,
 `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, `SECCOMP_IOCTL_NOTIF_ADDFD`, and
 `PIDFD_THREAD`. Startup fails before launching the target when thread-scoped
 pidfds are unavailable.
@@ -59,8 +60,8 @@ udp_socket_mode = "lazy"
 CLI values override or extend file values. If no proxy is provided, the default
 is `socks5://127.0.0.1:1080`.
 Stable UDP mode requires `--enable-udp`. The deprecated
-`SUP_UDP_SOCKET_MODE` alias remains available for 0.5.0, with lower precedence
-than the CLI flag and TOML key; removal is planned for the following release.
+`SUP_UDP_SOCKET_MODE` alias remains available in 0.5.x, with lower precedence
+than the CLI flag and TOML key; removal is planned for 0.6.0.
 
 ## Implementation
 
@@ -359,6 +360,8 @@ direct CIDRs and the configured proxy endpoint.
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo clippy --all-targets --target x86_64-unknown-linux-musl -- -D warnings
+cargo test --target x86_64-unknown-linux-musl
 ```
 
 - The deterministic local TCP benchmark compares direct control with the

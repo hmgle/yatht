@@ -81,8 +81,8 @@ UDP now has an opt-in virtual-socket mode when generic UDP interception is
 enabled. Select it with `--enable-udp --udp-socket-mode=stable` or the
 `udp_socket_mode = "stable"` configuration key with `enable_udp = true`.
 The default `lazy` mode keeps the first-send replacement path.
-`SUP_UDP_SOCKET_MODE` is a deprecated, lowest-precedence alias retained for
-0.5.0 and scheduled for removal in the following release.
+`SUP_UDP_SOCKET_MODE` is a deprecated, lowest-precedence alias retained in
+0.5.x and scheduled for removal in 0.6.0.
 
 1. [x] Trap `socket(AF_INET/AF_INET6, SOCK_DGRAM, ...)` and inject the relay
    endpoint as the syscall result with `SECCOMP_ADDFD_FLAG_SEND`.

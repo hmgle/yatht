@@ -111,7 +111,7 @@ Defaults are the supported configuration; unsupported values fail startup.
 | `SUP_TCP_DATA_MOVER` | `buffered` (default), `splice` | Relay strategy; experimental `splice` moves data through kernel pipes with a per-round budget. |
 | `SUP_TCP_SPLICE_QUICKACK` | `on` (default), `off` | Flushes delayed ACK after small `splice` rounds; ignored by `buffered`. |
 | `SUP_TCP_PROXY_SESSION` | `cold` (default), `warm-one-shot` | Experimental `warm-one-shot` keeps up to 16 pre-established sessions (30 s idle timeout) for short-connection bursts over higher-RTT proxies. |
-| `SUP_UDP_SOCKET_MODE` | `lazy`, `stable` | **Deprecated** lowest-precedence alias for `--udp-socket-mode` (prints a notice; slated for removal after 0.5.0). |
+| `SUP_UDP_SOCKET_MODE` | `lazy`, `stable` | **Deprecated** lowest-precedence alias for `--udp-socket-mode` (prints a notice; retained in 0.5.x, slated for removal in 0.6.0). |
 
 </details>
 

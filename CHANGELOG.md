@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.5.1
+
+- Support static `x86_64-unknown-linux-musl` builds by using target-specific
+  seccomp `ioctl` request typing and avoiding deprecated `libc` time aliases
+  in `SO_RCVTIMEO` setup.
+- Add `x86_64-unknown-linux-musl` Clippy, test, release build, and static
+  linkage verification to CI, and publish static `x86_64-linux-musl` release
+  archives alongside `x86_64-linux-gnu`.
+- Restructure `README.md` with a runnable quick start and extract detailed
+  socket semantics, resource limits, and metrics reference into
+  `docs/COMPATIBILITY.md`; clarify DNS-over-TCP routing precedence and relayed
+  UDP epoll behavior.
+- Remove the redundant `package.homepage` field from `Cargo.toml`.
+
 ## 0.5.0
 
 - Require Rust 1.95 or newer for building from source; the Linux x86_64,
