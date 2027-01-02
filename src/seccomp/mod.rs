@@ -397,13 +397,7 @@ pub fn take_notification_error() -> Option<io::Error> {
 }
 
 pub fn notif_addfd(fd: RawFd, addfd: &mut SeccompNotifAddfd) -> io::Result<RawFd> {
-    let rc = unsafe {
-        libc::ioctl(
-            fd,
-            ioctl_notif_addfd() as libc::Ioctl,
-            addfd as *mut SeccompNotifAddfd,
-        )
-    };
+    let rc = unsafe { libc::ioctl(fd, ioctl_notif_addfd(), addfd as *mut SeccompNotifAddfd) };
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -473,7 +467,12 @@ fn record_notification_error(err: io::Error) {
     });
 }
 
-fn ioctl_mut_retry<T>(fd: RawFd, request: libc::c_ulong, arg: &mut T) -> io::Result<()> {
+#[cfg(target_env = "musl")]
+type IoctlRequest = libc::c_int;
+#[cfg(not(target_env = "musl"))]
+type IoctlRequest = libc::c_ulong;
+
+fn ioctl_mut_retry<T>(fd: RawFd, request: IoctlRequest, arg: &mut T) -> io::Result<()> {
     loop {
         match ioctl_mut(fd, request, arg) {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -482,8 +481,8 @@ fn ioctl_mut_retry<T>(fd: RawFd, request: libc::c_ulong, arg: &mut T) -> io::Res
     }
 }
 
-fn ioctl_mut<T>(fd: RawFd, request: libc::c_ulong, arg: &mut T) -> io::Result<()> {
-    let rc = unsafe { libc::ioctl(fd, request as libc::Ioctl, arg as *mut T) };
+fn ioctl_mut<T>(fd: RawFd, request: IoctlRequest, arg: &mut T) -> io::Result<()> {
+    let rc = unsafe { libc::ioctl(fd, request, arg as *mut T) };
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -517,18 +516,19 @@ const IOC_WRITE: u8 = 1;
 const IOC_READ: u8 = 2;
 const SECCOMP_IOC_MAGIC: u8 = b'!';
 
-const fn ioc(dir: u8, ty: u8, nr: u8, size: usize) -> libc::c_ulong {
-    ((dir as libc::c_ulong) << IOC_DIRSHIFT)
-        | ((ty as libc::c_ulong) << IOC_TYPESHIFT)
-        | ((nr as libc::c_ulong) << IOC_NRSHIFT)
-        | ((size as libc::c_ulong) << IOC_SIZESHIFT)
+const fn ioc(dir: u8, ty: u8, nr: u8, size: usize) -> IoctlRequest {
+    let encoded = ((dir as u32) << IOC_DIRSHIFT)
+        | ((ty as u32) << IOC_TYPESHIFT)
+        | ((nr as u32) << IOC_NRSHIFT)
+        | ((size as u32) << IOC_SIZESHIFT);
+    encoded as IoctlRequest
 }
 
-const fn iow<T>(nr: u8) -> libc::c_ulong {
+const fn iow<T>(nr: u8) -> IoctlRequest {
     ioc(IOC_WRITE, SECCOMP_IOC_MAGIC, nr, mem::size_of::<T>())
 }
 
-const fn iowr<T>(nr: u8) -> libc::c_ulong {
+const fn iowr<T>(nr: u8) -> IoctlRequest {
     ioc(
         IOC_READ | IOC_WRITE,
         SECCOMP_IOC_MAGIC,
@@ -537,19 +537,19 @@ const fn iowr<T>(nr: u8) -> libc::c_ulong {
     )
 }
 
-const fn ioctl_notif_recv() -> libc::c_ulong {
+const fn ioctl_notif_recv() -> IoctlRequest {
     iowr::<SeccompNotif>(0)
 }
 
-const fn ioctl_notif_send() -> libc::c_ulong {
+const fn ioctl_notif_send() -> IoctlRequest {
     iowr::<SeccompNotifResp>(1)
 }
 
-const fn ioctl_notif_id_valid() -> libc::c_ulong {
+const fn ioctl_notif_id_valid() -> IoctlRequest {
     iow::<u64>(2)
 }
 
-const fn ioctl_notif_addfd() -> libc::c_ulong {
+const fn ioctl_notif_addfd() -> IoctlRequest {
     iow::<SeccompNotifAddfd>(3)
 }
 
@@ -657,5 +657,13 @@ mod tests {
             take_notification_error().and_then(|err| err.raw_os_error()),
             Some(libc::EBADF)
         );
+    }
+
+    #[test]
+    fn seccomp_ioctl_request_encodings_match_linux_abi() {
+        assert_eq!(ioctl_notif_recv() as u32, 0xc050_2100);
+        assert_eq!(ioctl_notif_send() as u32, 0xc018_2101);
+        assert_eq!(ioctl_notif_id_valid() as u32, 0x4008_2102);
+        assert_eq!(ioctl_notif_addfd() as u32, 0x4018_2103);
     }
 }
