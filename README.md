@@ -32,10 +32,17 @@ notification (`SECCOMP_IOCTL_NOTIF_ADDFD`), with no `LD_PRELOAD` or `ptrace`.
 
 ## Quick Start
 
-Build the release binary from the repository root.
+Build the release binary from the repository root:
 
 ```sh
 cargo build --release
+```
+
+Or build a statically linked musl binary:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
 ```
 
 Replace `127.0.0.1:7890` with your proxy address and put `--` before the target
@@ -152,6 +159,13 @@ Run the standard checks:
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+```
+
+Run the static musl checks:
+
+```sh
+cargo clippy --all-targets --target x86_64-unknown-linux-musl -- -D warnings
+cargo test --target x86_64-unknown-linux-musl
 ```
 
 Run the deterministic local TCP broker benchmark (writes results under
