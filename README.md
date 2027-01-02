@@ -15,6 +15,8 @@ notification (`SECCOMP_IOCTL_NOTIF_ADDFD`), with no `LD_PRELOAD` or `ptrace`.
   `epoll` registrations, `dup(2)`/`fork(2)` aliases, and socket options intact).
 - **DNS-over-TCP (`--enable-dns`)**: Tunnels UDP/53 queries over TCP through
   either SOCKS5 or HTTP CONNECT proxies.
+- **Tor friendly**: Connects to a SOCKS5 Unix socket (`unix+socks5://`) and can
+  resolve names through Tor itself (`--tor-dns`).
 - **Experimental UDP (`--enable-udp`)**: Relays generic UDP over SOCKS5 UDP
   ASSOCIATE, with optional stable socket identity (`--udp-socket-mode=stable`).
 - **Static-binary friendly**: Operates at the syscall layer, working even for
@@ -78,6 +80,7 @@ bypass_local = true
 bypass_cidrs = []
 proxy_cidrs = []
 enable_dns = false
+tor_dns = false
 enable_udp = false
 dns_server = "1.1.1.1:53"
 udp_socket_mode = "lazy"
@@ -87,7 +90,7 @@ debug = false
 
 | Flag | Description |
 | --- | --- |
-| `--proxy <url>` | `socks5://[user:pass@]host:port` or `http://host:port`. Percent-encode reserved characters in SOCKS5 credentials. |
+| `--proxy <url>` | `socks5://[user:pass@]host:port`, `unix+socks5://[user:pass@]/absolute/path` or `http://host:port`. Percent-encode reserved characters in SOCKS5 credentials. |
 | `--config <path>` | Load settings from a TOML configuration file. |
 | `--bypass-cidr <CIDR>` | Direct-route matching destinations (repeatable). |
 | `--proxy-cidr <CIDR>` | Proxy only matching destinations (repeatable). |
@@ -95,6 +98,7 @@ debug = false
 | `--connect-timeout <duration>` | Absolute proxy setup deadline per flow and for startup proxy DNS resolution (default `10s`). |
 | `--enable-dns` | Redirect UDP/53 as DNS-over-TCP, taking precedence over local and CIDR routing rules. |
 | `--dns-server <addr>` | Upstream DNS server for `--enable-dns` (default `1.1.1.1:53`). |
+| `--tor-dns` | Answer UDP/53 with Tor's SOCKS5 `RESOLVE` commands. Use instead of `--enable-dns`. |
 | `--enable-udp` | Redirect generic UDP via SOCKS5 UDP ASSOCIATE (experimental). |
 | `--udp-socket-mode <lazy\|stable>` | UDP socket identity model (default `lazy`; `stable` requires `--enable-udp`). |
 | `--debug` | Print routing and notification diagnostics. |
@@ -124,6 +128,29 @@ Defaults are the supported configuration; unsupported values fail startup.
 | TCP `connect(2)` | Yes | Yes | Stable (conventional blocking clients) |
 | DNS-over-TCP (UDP/53) | Yes | Yes | Supported (`--enable-dns`) |
 | Generic UDP | Yes (UDP ASSOCIATE) | No | Experimental (`--enable-udp`) |
+| Tor name resolution | Yes (Tor extension) | No | `--tor-dns` |
+
+### Unix socket proxies and Tor
+
+```sh
+bwrap ... --unshare-net ... -- yatht --tor-dns \
+  --proxy 'unix+socks5://<torS0X>:random-string@/run/tor/socks.sock' -- \
+  curl https://example.com
+```
+
+- Quote the URL, or the shell reads `<` and `>` as redirections. The password
+  only selects the circuit isolation group. Tor 0.4.9.1 and later require a
+  format type after `<torS0X>`, so `yatht` sends the bare prefix as
+  `<torS0X>0`.
+- The socket path is absolute, is used verbatim, and must be visible inside the
+  sandbox.
+- `--enable-udp` and `SUP_TCP_PROXY_SESSION=warm-one-shot` are refused with a
+  Unix socket. HTTP CONNECT is not available over one.
+- `--tor-dns` gets one address or name per query from Tor, so `AAAA` answers
+  are usually empty, and `MX`, `TXT`, `SRV` and other types always are. Only
+  UDP queries are answered; DNS over TCP to a local resolver is not.
+- `.onion` names are not supported. Tor's `SafeSocks 1` is incompatible,
+  because `yatht` connects by IP address.
 
 ### TCP
 

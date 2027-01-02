@@ -7,6 +7,9 @@ const IO_BATCH: usize = 16;
 // Separate streams preserve each original DNS destination even if replies
 // arrive out of order or reuse transaction IDs across destinations.
 const MAX_DNS_STREAMS: usize = 16;
+// Tor answers one name per connection and may take seconds, so every lookup
+// runs on its own thread, at most this many per relay.
+const MAX_TOR_LOOKUPS: usize = 16;
 
 struct DnsStream {
     source: Destination,
@@ -16,6 +19,8 @@ struct DnsStream {
 #[derive(Default)]
 struct Transports {
     dns: Vec<DnsStream>,
+    /// Cloned into each lookup thread, so the reference count tracks them.
+    tor_lookups: Arc<()>,
     socks: Option<proxy::Socks5UdpAssociation>,
     direct: Option<DirectUdpSocket>,
 }
@@ -41,6 +46,12 @@ impl Transports {
                     .as_ref()
                     .unwrap()
                     .send_datagram(job.dest, &job.payload)?;
+            }
+            UdpRouteKind::Dns if cfg.tor_dns => {
+                if Arc::strong_count(&self.tor_lookups) > MAX_TOR_LOOKUPS {
+                    return Ok(false);
+                }
+                spawn_tor_lookup(cfg, handle, job, Arc::clone(&self.tor_lookups))?;
             }
             UdpRouteKind::Dns => {
                 let index = match self.dns.iter().position(|stream| stream.source == job.dest) {
@@ -285,6 +296,34 @@ pub(super) fn udp_relay_io(
     }
     // Also releases a reader blocked on a full job queue when rx is dropped.
     handle.shutdown();
+}
+
+/// The client always gets a response, SERVFAIL if Tor could not resolve.
+fn spawn_tor_lookup(
+    cfg: &UdpRelayConfig,
+    handle: &UdpRelayIo,
+    job: &UdpJob,
+    slot: Arc<()>,
+) -> io::Result<()> {
+    let (cfg, handle) = (cfg.clone(), handle.clone());
+    let (source, query) = (job.dest, job.payload.clone());
+    thread::Builder::new()
+        .name("yatht-tor-dns".to_string())
+        .stack_size(UDP_RELAY_THREAD_STACK_SIZE)
+        .spawn(move || {
+            let _slot = slot;
+            let deadline = proxy::Deadline::after(cfg.timeout);
+            let response = proxy::tor_dns::answer(&cfg.proxy, &query, deadline).or_else(|err| {
+                log_error(&cfg, &err);
+                proxy::tor_dns::servfail(&query)
+            });
+            match response {
+                Ok(payload) => deliver(&cfg, &handle, UdpRelayResponse { source, payload }),
+                // Not a query that can be answered at all.
+                Err(_) => cfg.observability.record_udp_job_dropped(),
+            }
+        })?;
+    Ok(())
 }
 
 fn deliver(cfg: &UdpRelayConfig, handle: &UdpRelayIo, response: UdpRelayResponse) {

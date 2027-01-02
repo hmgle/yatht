@@ -2,7 +2,9 @@ use std::io::{self, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket,
 };
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,6 +14,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::config::{ProxyConfig, ProxyEndpoint};
 use crate::supervisor::Destination;
 
+pub mod tor_dns;
 pub mod warm;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -335,21 +338,37 @@ fn parse_socks5_auth_reply(reply: [u8; 2]) -> Result<()> {
     Ok(())
 }
 
-fn socks5_connect_request_frame(dest: Destination) -> Vec<u8> {
-    let mut req = Vec::with_capacity(22);
-    req.extend_from_slice(&[0x05, 0x01, 0x00]);
-    match dest.ip {
-        IpAddr::V4(ip) => {
+/// An address as SOCKS5 carries it: in a request or in a reply.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Socks5Host {
+    Ip(IpAddr),
+    Domain(String),
+}
+
+fn socks5_request_frame(command: u8, host: &Socks5Host, port: u16) -> Vec<u8> {
+    let mut req = vec![0x05, command, 0x00];
+    match host {
+        Socks5Host::Ip(IpAddr::V4(ip)) => {
             req.push(0x01);
             req.extend_from_slice(&ip.octets());
         }
-        IpAddr::V6(ip) => {
+        Socks5Host::Ip(IpAddr::V6(ip)) => {
             req.push(0x04);
             req.extend_from_slice(&ip.octets());
         }
+        Socks5Host::Domain(name) => {
+            req.push(0x03);
+            // Callers pass names that fit the one-byte length.
+            req.push(name.len() as u8);
+            req.extend_from_slice(name.as_bytes());
+        }
     }
-    req.extend_from_slice(&dest.port.to_be_bytes());
+    req.extend_from_slice(&port.to_be_bytes());
     req
+}
+
+fn socks5_connect_request_frame(dest: Destination) -> Vec<u8> {
+    socks5_request_frame(0x01, &Socks5Host::Ip(dest.ip), dest.port)
 }
 
 fn socks5_greet(
@@ -401,46 +420,90 @@ fn socks5_request(stream: &mut TcpStream, dest: Destination, deadline: Deadline)
     Ok(())
 }
 
-pub(crate) fn read_socks5_reply_addr(
+/// Reads one reply. The inner error is the proxy's nonzero reply code; Tor
+/// zeroes the rest of such a reply, so nothing after the code is parsed.
+fn read_socks5_reply(
     stream: &mut TcpStream,
     deadline: Deadline,
-) -> Result<SocketAddr> {
+) -> Result<std::result::Result<(Socks5Host, u16), u8>> {
     let mut head = [0_u8; 4];
     read_exact_with_deadline(stream, &mut head, deadline)?;
     if head[0] != 0x05 {
         bail!("bad SOCKS5 response version {}", head[0]);
     }
     if head[1] != 0x00 {
-        bail!("SOCKS5 request failed with reply code {:#x}", head[1]);
+        return Ok(Err(head[1]));
     }
 
-    let ip = match head[3] {
+    let host = match head[3] {
         0x01 => {
             let mut octets = [0_u8; 4];
             read_exact_with_deadline(stream, &mut octets, deadline)?;
-            IpAddr::V4(Ipv4Addr::from(octets))
+            Socks5Host::Ip(IpAddr::V4(Ipv4Addr::from(octets)))
         }
         0x03 => {
             let mut len = [0_u8; 1];
             read_exact_with_deadline(stream, &mut len, deadline)?;
             let mut name = vec![0_u8; len[0] as usize];
             read_exact_with_deadline(stream, &mut name, deadline)?;
-            let host = String::from_utf8(name).context("SOCKS5 relay domain is not UTF-8")?;
-            let mut port_buf = [0_u8; 2];
-            read_exact_with_deadline(stream, &mut port_buf, deadline)?;
-            let port = u16::from_be_bytes(port_buf);
-            return resolve_one_with_deadline(format_host_port(&host, port), deadline);
+            Socks5Host::Domain(String::from_utf8(name).context("SOCKS5 domain is not UTF-8")?)
         }
         0x04 => {
             let mut octets = [0_u8; 16];
             read_exact_with_deadline(stream, &mut octets, deadline)?;
-            IpAddr::V6(Ipv6Addr::from(octets))
+            Socks5Host::Ip(IpAddr::V6(Ipv6Addr::from(octets)))
         }
         atyp => bail!("bad SOCKS5 bind address type {atyp:#x}"),
     };
     let mut port = [0_u8; 2];
     read_exact_with_deadline(stream, &mut port, deadline)?;
-    Ok(SocketAddr::new(ip, u16::from_be_bytes(port)))
+    Ok(Ok((host, u16::from_be_bytes(port))))
+}
+
+pub(crate) fn read_socks5_reply_addr(
+    stream: &mut TcpStream,
+    deadline: Deadline,
+) -> Result<SocketAddr> {
+    match read_socks5_reply(stream, deadline)? {
+        Ok((Socks5Host::Ip(ip), port)) => Ok(SocketAddr::new(ip, port)),
+        Ok((Socks5Host::Domain(host), port)) => {
+            resolve_one_with_deadline(format_host_port(&host, port), deadline)
+        }
+        Err(code) => bail!("SOCKS5 request failed with reply code {code:#x}"),
+    }
+}
+
+/// One RESOLVE or RESOLVE_PTR request (Tor's SOCKS extensions) on its own
+/// connection, which Tor closes after replying. The inner error is the reply
+/// code.
+fn socks5_lookup(
+    proxy: &ProxyConfig,
+    command: u8,
+    host: &Socks5Host,
+    deadline: Deadline,
+) -> Result<std::result::Result<Socks5Host, u8>> {
+    let ProxyConfig::Socks5 {
+        endpoint,
+        username,
+        password,
+    } = proxy
+    else {
+        bail!("Tor name resolution requires a SOCKS5 proxy");
+    };
+    let mut stream = connect_with_deadline(endpoint, deadline)
+        .with_context(|| format!("connect SOCKS5 proxy {}", endpoint.authority()))?;
+    socks5_greet(
+        &mut stream,
+        username.as_deref(),
+        password.as_deref(),
+        deadline,
+    )?;
+    write_all_with_deadline(
+        &mut stream,
+        &socks5_request_frame(command, host, 0),
+        deadline,
+    )?;
+    Ok(read_socks5_reply(&mut stream, deadline)?.map(|(host, _port)| host))
 }
 
 fn normalize_relay_addr(relay: SocketAddr, proxy_peer: SocketAddr) -> SocketAddr {
@@ -617,7 +680,20 @@ fn clear_handshake_timeouts(stream: &TcpStream) -> Result<()> {
     Ok(())
 }
 
+/// A Unix socket connection travels as a `TcpStream`: reads, writes, timeouts,
+/// nonblocking mode, poll and shutdown behave the same for both stream socket
+/// families. TCP options and address queries fail on it, so no caller of a
+/// Unix proxy may require them.
+fn connect_unix(path: &Path) -> io::Result<TcpStream> {
+    // A local connect returns at once unless the listener's backlog is full.
+    let stream = UnixStream::connect(path)?;
+    Ok(TcpStream::from(OwnedFd::from(stream)))
+}
+
 fn connect_with_deadline(endpoint: &ProxyEndpoint, deadline: Deadline) -> Result<TcpStream> {
+    if let Some(path) = endpoint.unix_path() {
+        return Ok(connect_unix(path)?);
+    }
     let mut last_err = None;
     for sockaddr in endpoint.addrs() {
         match TcpStream::connect_timeout(sockaddr, deadline.remaining()?) {
