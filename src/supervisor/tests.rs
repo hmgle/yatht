@@ -962,6 +962,7 @@ fn test_config(enable_dns: bool) -> EffectiveConfig {
         proxy_cidrs: Vec::new(),
         connect_timeout: Duration::from_secs(10),
         enable_dns,
+        tor_dns: false,
         enable_udp: false,
         dns_server: enable_dns.then(|| SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53))),
         udp_socket_mode: UdpSocketMode::Lazy,

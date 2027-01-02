@@ -214,6 +214,7 @@ pub(super) struct UdpRelayConfig {
     pub(super) observability: Observability,
     pub(super) proxy: crate::config::ProxyConfig,
     pub(super) dns_server: Destination,
+    pub(super) tor_dns: bool,
     pub(super) timeout: Duration,
     pub(super) debug: bool,
 }
@@ -347,6 +348,7 @@ pub(super) fn build_udp_relay_config(
         observability,
         proxy: cfg.proxy.clone(),
         dns_server,
+        tor_dns: cfg.tor_dns,
         timeout: cfg.connect_timeout,
         debug: cfg.debug,
     }

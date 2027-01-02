@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Accept `unix+socks5://[user:pass@]/path` to reach a SOCKS5 proxy over a Unix
+  socket. Generic UDP and warm sessions are refused in that mode.
+- Add `--tor-dns`, which answers UDP/53 with Tor's SOCKS5 `RESOLVE` and
+  `RESOLVE_PTR` commands.
+
 ## 0.5.1
 
 - Support static `x86_64-unknown-linux-musl` builds by using target-specific

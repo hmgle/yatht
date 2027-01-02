@@ -210,6 +210,7 @@ enum BrokerCommand {
 struct TcpRelay {
     target: TcpStream,
     upstream: TcpStream,
+    unix_upstream: bool,
     target_to_upstream: RelayChannel,
     upstream_to_target: RelayChannel,
     target_read_eof: bool,
@@ -840,20 +841,20 @@ impl TcpBrokerReactor {
         // A failed second add leaves the first registration behind only until
         // the caller drops the relay: closing the sole descriptor reference
         // detaches it from the epoll set.
-        epoll_ctl(
+        epoll_watch(
             &self.resources.observability,
             epfd,
-            libc::EPOLL_CTL_ADD,
             relay.target.as_raw_fd(),
-            poll_to_epoll_interest(target.events),
+            0,
+            target.events,
             encode_flow_token(slot, generation, false),
         )?;
-        epoll_ctl(
+        epoll_watch(
             &self.resources.observability,
             epfd,
-            libc::EPOLL_CTL_ADD,
             relay.upstream.as_raw_fd(),
-            poll_to_epoll_interest(upstream.events),
+            0,
+            upstream.events,
             encode_flow_token(slot, generation, true),
         )?;
         ep.interests[slot] = SlotInterest {
@@ -978,29 +979,22 @@ impl TcpBrokerReactor {
         let upstream_fd = relay.upstream.as_raw_fd();
         let epfd = ep.epfd.as_raw_fd();
         let cached = ep.interests[slot];
-        let mut changed = false;
-        if cached.target != target.events {
-            epoll_ctl(
-                &self.resources.observability,
-                epfd,
-                libc::EPOLL_CTL_MOD,
-                target_fd,
-                poll_to_epoll_interest(target.events),
-                encode_flow_token(slot, generation, false),
-            )?;
-            changed = true;
-        }
-        if cached.upstream != upstream.events {
-            epoll_ctl(
-                &self.resources.observability,
-                epfd,
-                libc::EPOLL_CTL_MOD,
-                upstream_fd,
-                poll_to_epoll_interest(upstream.events),
-                encode_flow_token(slot, generation, true),
-            )?;
-            changed = true;
-        }
+        let mut changed = epoll_watch(
+            &self.resources.observability,
+            epfd,
+            target_fd,
+            cached.target,
+            target.events,
+            encode_flow_token(slot, generation, false),
+        )?;
+        changed |= epoll_watch(
+            &self.resources.observability,
+            epfd,
+            upstream_fd,
+            cached.upstream,
+            upstream.events,
+            encode_flow_token(slot, generation, true),
+        )?;
         ep.interests[slot] = SlotInterest {
             target: target.events,
             upstream: upstream.events,
@@ -1216,6 +1210,29 @@ fn poll_to_epoll_interest(events: libc::c_short) -> u32 {
     bits
 }
 
+/// Moves one endpoint's registration from the `old` to the `new` interest. An
+/// idle endpoint leaves the set, as with `poll`: epoll reports a hang-up even
+/// for an empty interest mask, and a Unix socket hangs up as soon as its peer
+/// closes, while the peer's last bytes are still unread.
+fn epoll_watch(
+    observability: &Observability,
+    epfd: RawFd,
+    fd: RawFd,
+    old: libc::c_short,
+    new: libc::c_short,
+    token: u64,
+) -> io::Result<bool> {
+    let op = match (old, new) {
+        _ if old == new => return Ok(false),
+        (0, _) => libc::EPOLL_CTL_ADD,
+        (_, 0) => libc::EPOLL_CTL_DEL,
+        _ => libc::EPOLL_CTL_MOD,
+    };
+    let events = poll_to_epoll_interest(new);
+    epoll_ctl(observability, epfd, op, fd, events, token)?;
+    Ok(true)
+}
+
 fn epoll_ctl(
     observability: &Observability,
     epfd: RawFd,
@@ -1258,7 +1275,11 @@ impl TcpRelay {
         target.set_nonblocking(true)?;
         upstream.set_nonblocking(true)?;
         target.set_nodelay(true)?;
-        upstream.set_nodelay(true)?;
+        // A `unix+socks5` proxy connection has no IP address, nor TCP options.
+        let unix_upstream = upstream.local_addr().is_err();
+        if !unix_upstream {
+            upstream.set_nodelay(true)?;
+        }
         let (target_to_upstream, upstream_to_target) = match mover {
             DataMoverKind::Buffered => (RelayChannel::buffered(), RelayChannel::buffered()),
             DataMoverKind::Splice => match RelayChannel::spliced_pair(&permit.resources) {
@@ -1275,6 +1296,7 @@ impl TcpRelay {
         Ok(Self {
             target,
             upstream,
+            unix_upstream,
             target_to_upstream,
             upstream_to_target,
             target_read_eof: false,
@@ -1392,10 +1414,7 @@ impl TcpRelay {
             && !self.target_to_upstream.is_empty()
             && upstream_events & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0
         {
-            upstream_progress = self
-                .target_to_upstream
-                .flush_to(&self.upstream, &self.permit.resources)?
-                == WriteOutcome::Progress;
+            upstream_progress = self.flush_upstream()?;
         }
         let target_read = if self.can_read_target(&self.permit.resources)
             && target_events & (libc::POLLIN | libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
@@ -1415,10 +1434,7 @@ impl TcpRelay {
             && !self.upstream_write_shutdown
             && !self.target_to_upstream.is_empty()
         {
-            upstream_progress |= self
-                .target_to_upstream
-                .flush_to(&self.upstream, &self.permit.resources)?
-                == WriteOutcome::Progress;
+            upstream_progress |= self.flush_upstream()?;
         }
         let upstream_read = if self.can_read_upstream(&self.permit.resources)
             && upstream_events & (libc::POLLIN | libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR)
@@ -1464,6 +1480,20 @@ impl TcpRelay {
 
         let half_close_progress = self.propagate_half_closes();
         Ok(target_progress || upstream_progress || half_close_progress)
+    }
+
+    fn flush_upstream(&mut self) -> io::Result<bool> {
+        let resources = &self.permit.resources;
+        match self.target_to_upstream.flush_to(&self.upstream, resources) {
+            // A Unix socket fails a write as soon as the proxy has closed,
+            // where TCP would accept the bytes and lose them. Lose them here
+            // too, so that the rest of the response still gets through.
+            Err(err) if self.unix_upstream && err.kind() == io::ErrorKind::BrokenPipe => {
+                self.target_to_upstream.discard(resources)?;
+                Ok(true)
+            }
+            result => Ok(result? == WriteOutcome::Progress),
+        }
     }
 
     fn propagate_half_closes(&mut self) -> bool {
@@ -1712,6 +1742,21 @@ impl RelayChannel {
         }
     }
 
+    /// Drops the unsent bytes and leaves the channel ready for more.
+    fn discard(&mut self, resources: &BrokerResources) -> io::Result<()> {
+        let pending = self.len();
+        match self {
+            Self::Buffered(buffer) => buffer.release_capacity(resources),
+            Self::Spliced(pipe) => {
+                pipe.drain()?;
+                resources.observability.tcp_pipe_removed(pending);
+            }
+        }
+        resources.release_pending(pending);
+        resources.observability.tcp_pending_removed(pending);
+        Ok(())
+    }
+
     fn release(&mut self, resources: &BrokerResources) {
         match self {
             Self::Buffered(buffer) => buffer.release_capacity(resources),
@@ -1776,6 +1821,23 @@ impl SplicePipe {
     fn release(self, resources: &BrokerResources) {
         debug_assert_eq!(self.len, 0);
         resources.release_buffer_capacity(self.capacity);
+    }
+
+    /// Empties the pipe. A failed splice leaves its bytes queued.
+    fn drain(&mut self) -> io::Result<()> {
+        let mut sink = [0_u8; 4096];
+        while self.len > 0 {
+            let want = sink.len().min(self.len);
+            // SAFETY: `sink` is writable for at least `want` bytes.
+            let rc =
+                unsafe { libc::read(self.read_end.as_raw_fd(), sink.as_mut_ptr().cast(), want) };
+            if rc <= 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.len -= rc as usize;
+        }
+        self.full = false;
+        Ok(())
     }
 
     fn read_from_socket(
@@ -2133,9 +2195,10 @@ mod tests {
     use std::fs;
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener, UdpSocket};
-    use std::os::fd::IntoRawFd;
+    use std::os::fd::{IntoRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tempfile::tempdir;
 
@@ -2186,6 +2249,60 @@ mod tests {
         let mut response = Vec::new();
         target.read_to_end(&mut response).unwrap();
         assert_eq!(response, b"response");
+
+        broker.shutdown().unwrap();
+        reactor_thread.join().unwrap();
+    }
+
+    // A Unix socket upstream hangs up as soon as the proxy closes, with the
+    // end of the response still queued, and then fails any write at once.
+    #[test]
+    fn unix_upstream_delivers_everything_after_the_proxy_closes() {
+        for kind in [ReactorKind::Poll, ReactorKind::Epoll] {
+            for mover in [DataMoverKind::Buffered, DataMoverKind::Splice] {
+                unix_upstream_close_case(kind, mover);
+            }
+        }
+    }
+
+    fn unix_upstream_close_case(kind: ReactorKind, mover: DataMoverKind) {
+        let (broker, reactor) = test_broker_backends(kind, mover, 1, DEFAULT_MAX_PENDING_BYTES);
+        let reactor_thread = thread::spawn(move || reactor.run().unwrap());
+        let (mut target, broker_target) = tcp_pair();
+        let (broker_upstream, mut remote) = UnixStream::pair().unwrap();
+        set_timeout(&target);
+        let permit = broker.reserve_flow().unwrap();
+        broker
+            .register(
+                broker_target,
+                TcpStream::from(OwnedFd::from(broker_upstream)),
+                permit,
+            )
+            .unwrap();
+
+        // Fill the whole path while the target is not reading, then close.
+        remote
+            .set_write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut sent = 0;
+        while let Ok(written) = remote.write(&[7; 64 * 1024]) {
+            sent += written;
+        }
+        drop(remote);
+        // More than a pipe holds, so that several batches are dropped.
+        target.write_all(&[1; 256 * 1024]).unwrap();
+
+        let mut response = Vec::new();
+        target.read_to_end(&mut response).unwrap();
+        assert_eq!(response.len(), sent, "{kind:?} {mover:?}");
+
+        // The flow ends with the target, which frees the only flow slot.
+        target.shutdown(Shutdown::Write).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while broker.reserve_flow().is_err() {
+            assert!(Instant::now() < deadline, "{kind:?} {mover:?}: flow open");
+            thread::sleep(Duration::from_millis(10));
+        }
 
         broker.shutdown().unwrap();
         reactor_thread.join().unwrap();

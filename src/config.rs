@@ -1,7 +1,8 @@
 use std::ffi::OsString;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
+use std::os::unix::net::SocketAddr as UnixSocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -12,6 +13,8 @@ use ipnet::IpNet;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use url::Url;
+
+use crate::proxy::warm::{proxy_session_source_from_env, ProxySessionSource};
 
 /// Deprecated alias for `--udp-socket-mode`, kept for one release.
 const UDP_SOCKET_MODE_ENV: &str = "SUP_UDP_SOCKET_MODE";
@@ -46,6 +49,12 @@ pub struct Cli {
 
     #[arg(
         long,
+        help = "Answer UDP/53 with Tor's SOCKS5 RESOLVE command (replaces --enable-dns)"
+    )]
+    pub tor_dns: bool,
+
+    #[arg(
+        long,
         help = "Experimental request/response UDP through SOCKS5 UDP ASSOCIATE"
     )]
     pub enable_udp: bool,
@@ -77,7 +86,9 @@ pub struct EffectiveConfig {
     pub bypass_cidrs: Vec<IpNet>,
     pub proxy_cidrs: Vec<IpNet>,
     pub connect_timeout: Duration,
+    /// UDP/53 is redirected: over DNS-over-TCP, or to Tor if `tor_dns` is set.
     pub enable_dns: bool,
+    pub tor_dns: bool,
     pub enable_udp: bool,
     pub dns_server: Option<SocketAddr>,
     pub udp_socket_mode: UdpSocketMode,
@@ -127,6 +138,7 @@ struct FileConfig {
     bypass_cidrs: Option<Vec<IpNet>>,
     proxy_cidrs: Option<Vec<IpNet>>,
     enable_dns: Option<bool>,
+    tor_dns: Option<bool>,
     enable_udp: Option<bool>,
     dns_server: Option<String>,
     udp_socket_mode: Option<UdpSocketMode>,
@@ -175,6 +187,10 @@ impl EffectiveConfig {
         proxy_cidrs.extend(cli.proxy_cidrs);
 
         let enable_dns = cli.enable_dns || file_cfg.enable_dns.unwrap_or(false);
+        let tor_dns = cli.tor_dns || file_cfg.tor_dns.unwrap_or(false);
+        if enable_dns && tor_dns {
+            bail!("--tor-dns replaces --enable-dns; use only one of them");
+        }
         let dns_server_raw = cli
             .dns_server
             .or(file_cfg.dns_server)
@@ -196,7 +212,8 @@ impl EffectiveConfig {
             bypass_cidrs,
             proxy_cidrs,
             connect_timeout,
-            enable_dns,
+            enable_dns: enable_dns || tor_dns,
+            tor_dns,
             enable_udp: cli.enable_udp || file_cfg.enable_udp.unwrap_or(false),
             dns_server,
             udp_socket_mode: cli
@@ -209,6 +226,12 @@ impl EffectiveConfig {
             command: cli.command,
         };
         cfg.validate()?;
+        // The warm session pool dials the proxy's IP addresses.
+        if cfg.proxy.is_unix()
+            && proxy_session_source_from_env()? == ProxySessionSource::WarmOneShot
+        {
+            bail!("SUP_TCP_PROXY_SESSION=warm-one-shot is unsupported with a Unix socket proxy");
+        }
         Ok(cfg)
     }
 
@@ -218,6 +241,15 @@ impl EffectiveConfig {
         }
         if self.enable_udp && matches!(self.proxy, ProxyConfig::Http { .. }) {
             bail!("generic UDP redirection requires a SOCKS5 proxy");
+        }
+        if self.enable_udp && self.proxy.is_unix() {
+            bail!("--enable-udp is unsupported with a Unix socket proxy: UDP relaying needs IP");
+        }
+        if self.tor_dns && matches!(self.proxy, ProxyConfig::Http { .. }) {
+            bail!("--tor-dns requires a SOCKS5 proxy");
+        }
+        if self.tor_dns && self.enable_udp {
+            bail!("--enable-udp is unsupported with --tor-dns: Tor does not relay UDP");
         }
         if self.udp_socket_mode == UdpSocketMode::Stable && !self.enable_udp {
             bail!("--udp-socket-mode=stable requires --enable-udp");
@@ -281,8 +313,14 @@ fn parse_udp_socket_mode_env(raw: Option<&str>) -> Result<Option<UdpSocketMode>>
 
 impl ProxyConfig {
     pub fn parse(raw: &str) -> Result<Self> {
+        if let Some(rest) = raw.strip_prefix("unix+socks5://") {
+            return Self::parse_unix_socks5(rest);
+        }
         let url = Url::parse(raw).with_context(|| {
-            format!("parse proxy URL {raw:?}; expected socks5://host:port or http://host:port")
+            format!(
+                "parse proxy URL {raw:?}; expected socks5://host:port, \
+                 unix+socks5:///path or http://host:port"
+            )
         })?;
         let host = url
             .host_str()
@@ -319,8 +357,48 @@ impl ProxyConfig {
                 }
                 Ok(Self::Http { endpoint })
             }
-            other => bail!("unsupported proxy scheme {other:?}; use socks5:// or http://"),
+            other => bail!(
+                "unsupported proxy scheme {other:?}; use socks5://, unix+socks5:// or http://"
+            ),
         }
+    }
+
+    /// Parses `[user[:password]@]/absolute/path`. A URL has no place for a
+    /// socket path next to credentials, so this form is split by hand. The
+    /// path is used verbatim; the credentials are percent-decoded.
+    fn parse_unix_socks5(rest: &str) -> Result<Self> {
+        let (userinfo, path) = match rest.find("@/") {
+            Some(at) if !rest.starts_with('/') => (&rest[..at], &rest[at + 1..]),
+            _ => ("", rest),
+        };
+        if !path.starts_with('/') {
+            bail!("expected unix+socks5://[user[:password]@]/absolute/path/to/socket");
+        }
+        UnixSocketAddr::from_pathname(path).context("invalid proxy socket path")?;
+
+        let (username, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+        let decode = |raw: &str, field| {
+            (!raw.is_empty())
+                .then(|| decode_proxy_userinfo(raw, field))
+                .transpose()
+        };
+        let mut username = decode(username, "username")?;
+        let password = decode(password, "password")?;
+        // Tor rejects its magic username prefix unless a format type follows
+        // (since 0.4.9.1). Type 0 means: isolate streams by the password.
+        if username.as_deref() == Some("<torS0X>") {
+            username = Some("<torS0X>0".to_string());
+        }
+        validate_socks5_credentials(username.as_deref(), password.as_deref())?;
+        Ok(Self::Socks5 {
+            endpoint: ProxyEndpoint::new(path.to_string()),
+            username,
+            password,
+        })
+    }
+
+    pub fn is_unix(&self) -> bool {
+        self.endpoint().unix_path().is_some()
     }
 
     pub fn endpoint(&self) -> &ProxyEndpoint {
@@ -359,8 +437,16 @@ impl ProxyEndpoint {
         Self { authority, addrs }
     }
 
+    /// `host:port`, or the socket path of a Unix endpoint.
     pub fn authority(&self) -> &str {
         &self.authority
+    }
+
+    /// Set for `unix+socks5` proxies. A `host:port` never starts with a slash.
+    pub fn unix_path(&self) -> Option<&Path> {
+        self.authority
+            .starts_with('/')
+            .then(|| Path::new(&self.authority))
     }
 
     pub fn addrs(&self) -> &[SocketAddr] {
@@ -368,7 +454,7 @@ impl ProxyEndpoint {
     }
 
     fn resolve(&mut self, timeout: Duration) -> Result<()> {
-        if !self.addrs.is_empty() {
+        if !self.addrs.is_empty() || self.unix_path().is_some() {
             return Ok(());
         }
 
@@ -649,6 +735,7 @@ mod tests {
             proxy_local: false,
             connect_timeout: None,
             enable_dns: true,
+            tor_dns: false,
             enable_udp: false,
             dns_server: Some("127.0.0.1:5353".to_string()),
             udp_socket_mode: None,
@@ -666,6 +753,50 @@ mod tests {
     }
 
     #[test]
+    fn parses_unix_socks5_proxy() {
+        let got = ProxyConfig::parse("unix+socks5://<torS0X>:a%40b@/run/tor.sock").unwrap();
+        assert_eq!(
+            got,
+            ProxyConfig::Socks5 {
+                endpoint: ProxyEndpoint::new("/run/tor.sock".to_string()),
+                username: Some("<torS0X>0".to_string()),
+                password: Some("a@b".to_string()),
+            }
+        );
+        assert!(got.is_unix());
+        assert_eq!(
+            ProxyConfig::parse("unix+socks5://<torS0X>0:a%40b@/run/tor.sock").unwrap(),
+            got
+        );
+        assert!(ProxyConfig::parse("unix+socks5:///run/a@b.sock")
+            .unwrap()
+            .is_unix());
+        for bad in [
+            "unix+socks5://",
+            "unix+socks5://run/tor.sock",
+            "unix+socks5://user@tor.sock",
+        ] {
+            assert!(ProxyConfig::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn tor_dns_and_unix_proxy_reject_unsupported_options() {
+        let load = |options: &[&str]| {
+            let mut args = vec!["yatht", "--proxy", "unix+socks5:///run/tor.sock"];
+            args.extend_from_slice(options);
+            args.extend_from_slice(&["--", "true"]);
+            EffectiveConfig::load(Cli::try_parse_from(args).unwrap())
+        };
+        assert!(load(&["--enable-udp"]).is_err());
+        assert!(load(&["--tor-dns", "--enable-dns"]).is_err());
+
+        let cfg = load(&["--tor-dns"]).unwrap();
+        assert!(cfg.enable_dns && cfg.tor_dns);
+        assert_eq!(cfg.dns_server, None);
+    }
+
+    #[test]
     fn route_prefers_bypass_cidr() {
         let cfg = EffectiveConfig {
             proxy: ProxyConfig::parse("socks5://127.0.0.1:1080").unwrap(),
@@ -674,6 +805,7 @@ mod tests {
             proxy_cidrs: vec![],
             connect_timeout: Duration::from_secs(10),
             enable_dns: false,
+            tor_dns: false,
             enable_udp: false,
             dns_server: None,
             udp_socket_mode: UdpSocketMode::Lazy,
@@ -755,6 +887,7 @@ mod tests {
             proxy_cidrs: vec![],
             connect_timeout: Duration::from_secs(10),
             enable_dns: false,
+            tor_dns: false,
             enable_udp: false,
             dns_server: None,
             udp_socket_mode: UdpSocketMode::Lazy,
