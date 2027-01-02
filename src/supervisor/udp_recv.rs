@@ -756,7 +756,7 @@ pub(super) fn socket_recv_timeout(fd: RawFd) -> Option<Duration> {
 }
 
 pub(super) fn set_socket_recv_timeout(fd: RawFd, timeout: Duration) -> io::Result<()> {
-    let tv_sec = libc::time_t::try_from(timeout.as_secs()).map_err(|_| {
+    let tv_sec = timeout.as_secs().try_into().map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "SO_RCVTIMEO duration does not fit timeval",
@@ -764,7 +764,7 @@ pub(super) fn set_socket_recv_timeout(fd: RawFd, timeout: Duration) -> io::Resul
     })?;
     let value = libc::timeval {
         tv_sec,
-        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+        tv_usec: timeout.subsec_micros().into(),
     };
     let rc = unsafe {
         libc::setsockopt(
