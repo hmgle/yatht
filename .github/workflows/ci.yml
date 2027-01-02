@@ -25,6 +25,36 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
+  rust-musl:
+    name: Rust musl checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl
+      - run: cargo clippy --all-targets --target x86_64-unknown-linux-musl -- -D warnings
+      - run: cargo test --target x86_64-unknown-linux-musl
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Verify static linkage
+        run: |
+          bin="target/x86_64-unknown-linux-musl/release/yatht"
+          test -x "${bin}"
+          phdrs="$(readelf -lW "${bin}")"
+          if grep -q 'INTERP' <<<"${phdrs}"; then
+            echo "Expected static musl binary without PT_INTERP" >&2
+            exit 1
+          fi
+          dynamic="$(readelf -dW "${bin}")"
+          if grep -q '(NEEDED)' <<<"${dynamic}"; then
+            echo "Expected static musl binary without DT_NEEDED entries" >&2
+            exit 1
+          fi
+
   benchmark-harness:
     name: Benchmark harness tests
     runs-on: ubuntu-latest

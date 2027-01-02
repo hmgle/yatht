@@ -12,20 +12,43 @@ env:
 
 jobs:
   build:
-    name: Build and upload release artifact
+    name: Build and upload release artifacts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Verify static musl linkage
+        run: |
+          bin="target/x86_64-unknown-linux-musl/release/yatht"
+          test -x "${bin}"
+          phdrs="$(readelf -lW "${bin}")"
+          if grep -q 'INTERP' <<<"${phdrs}"; then
+            echo "Expected static musl binary without PT_INTERP" >&2
+            exit 1
+          fi
+          dynamic="$(readelf -dW "${bin}")"
+          if grep -q '(NEEDED)' <<<"${dynamic}"; then
+            echo "Expected static musl binary without DT_NEEDED entries" >&2
+            exit 1
+          fi
       - name: Package
         run: |
-          dir="yatht-${GITHUB_REF_NAME}-x86_64-linux-gnu"
-          mkdir "${dir}"
-          cp target/release/yatht README.md LICENSE "${dir}/"
-          tar -czf "${dir}.tar.gz" "${dir}"
-          sha256sum "${dir}.tar.gz" > "${dir}.tar.gz.sha256"
+          package() {
+            local suffix="$1"
+            local bin="$2"
+            local dir="yatht-${GITHUB_REF_NAME}-${suffix}"
+            mkdir "${dir}"
+            cp "${bin}" README.md LICENSE "${dir}/"
+            tar -czf "${dir}.tar.gz" "${dir}"
+            sha256sum "${dir}.tar.gz" > "${dir}.tar.gz.sha256"
+          }
+          package "x86_64-linux-gnu" "target/release/yatht"
+          package "x86_64-linux-musl" "target/x86_64-unknown-linux-musl/release/yatht"
       - name: Upload to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
