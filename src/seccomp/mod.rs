@@ -397,7 +397,13 @@ pub fn take_notification_error() -> Option<io::Error> {
 }
 
 pub fn notif_addfd(fd: RawFd, addfd: &mut SeccompNotifAddfd) -> io::Result<RawFd> {
-    let rc = unsafe { libc::ioctl(fd, ioctl_notif_addfd(), addfd as *mut SeccompNotifAddfd) };
+    let rc = unsafe {
+        libc::ioctl(
+            fd,
+            ioctl_notif_addfd() as libc::Ioctl,
+            addfd as *mut SeccompNotifAddfd,
+        )
+    };
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -477,7 +483,7 @@ fn ioctl_mut_retry<T>(fd: RawFd, request: libc::c_ulong, arg: &mut T) -> io::Res
 }
 
 fn ioctl_mut<T>(fd: RawFd, request: libc::c_ulong, arg: &mut T) -> io::Result<()> {
-    let rc = unsafe { libc::ioctl(fd, request, arg as *mut T) };
+    let rc = unsafe { libc::ioctl(fd, request as libc::Ioctl, arg as *mut T) };
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
